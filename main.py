@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """news-image-20261205: write the 5 December 2026 world-news front page.
 
-Deterministic, standard library only. Validates the bundled PNG
-(1024x1024, <= 1 MiB) and copies it byte-identical to
-$MAKEFUN_OUTPUT_DIR/entry.png, then reads it back and verifies the copy.
+Deterministic, standard library only. Validates the bundled PNG and
+copies it byte-identical to $MAKEFUN_OUTPUT_DIR/entry.png, then reads it
+back and verifies the copy.
+
+The entry must be exactly 1024x1024 and at most 1 MiB; anything else is
+rejected loudly before a single byte is written. After writing, a short
+verification summary (dimensions, size, sha256) is printed to stdout.
 """
 
 import hashlib
@@ -15,7 +19,8 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "entry.png")
 MAX_BYTES = 1048576
-MAX_DIM = 1024
+REQUIRED_WIDTH = 1024
+REQUIRED_HEIGHT = 1024
 MAX_CHUNKS = 4096
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -36,23 +41,59 @@ def fail(msg):
     sys.exit(1)
 
 
+def verify_signature(data):
+    """Check the 8-byte PNG signature explicitly.
+
+    A PNG file always starts with 89 50 4E 47 0D 0A 1A 0A; anything else
+    is not a PNG and is rejected here, before any chunk is parsed.
+    """
+    if len(data) < 8:
+        fail(f"entry.png is only {len(data)} bytes, too short for a PNG")
+    if data[:8] != PNG_SIGNATURE:
+        fail(
+            "entry.png is not a PNG: bad signature "
+            f"(got {data[:8]!r}, expected {PNG_SIGNATURE!r})"
+        )
+
+
+def verify_iend(data, pos, length, stored_crc):
+    """Check one IEND chunk explicitly and confirm it is the last thing.
+
+    IEND must be exactly 12 bytes long (length 0, type IEND, CRC
+    0xAE426082) and must sit at the very end of the file; any trailing
+    bytes after it mean the file is not a clean PNG.
+    """
+    if length != 0:
+        fail(f"entry.png IEND chunk has non-zero length {length}")
+    if stored_crc != IEND_CRC:
+        fail(
+            f"entry.png IEND chunk has a bad CRC "
+            f"(stored {stored_crc:#010x}, expected {IEND_CRC:#010x})"
+        )
+    if pos + 12 != len(data):
+        fail("entry.png has trailing data after IEND")
+
+
 def validate_png(data):
     """Walk the PNG chunk stream, checking every chunk CRC.
 
-    Verifies the signature, the IHDR (dimensions, colour type and bit
-    depth), every chunk's CRC, and that the stream ends with a proper
-    12-byte IEND chunk (length 0, type IEND, CRC 0xAE426082). A PNG that
-    fails any of these is rejected before anything is written.
+    Verifies the signature, the IHDR (dimensions must be exactly
+    1024x1024, colour type and bit depth must be a valid PNG pair),
+    every chunk's CRC, and that the stream ends with a proper IEND
+    chunk. A PNG that fails any of these is rejected before anything
+    is written.
     """
     if len(data) > MAX_BYTES:
         fail(f"entry.png is {len(data)} bytes, over the 1 MiB limit")
-    if data[:8] != PNG_SIGNATURE:
-        fail("entry.png is not a PNG (bad signature)")
+    verify_signature(data)
     if len(data) < 33 or data[12:16] != b"IHDR":
         fail("entry.png has no IHDR chunk")
     width, height = struct.unpack(">II", data[16:24])
-    if width > MAX_DIM or height > MAX_DIM:
-        fail(f"entry.png is {width}x{height}, over the 1024x1024 limit")
+    if width != REQUIRED_WIDTH or height != REQUIRED_HEIGHT:
+        fail(
+            f"entry.png is {width}x{height}, but the entry must be "
+            f"exactly {REQUIRED_WIDTH}x{REQUIRED_HEIGHT}"
+        )
     bit_depth, color_type = data[24], data[25]
     if color_type not in VALID_IHDR_DEPTHS or (
         bit_depth not in VALID_IHDR_DEPTHS[color_type]
@@ -80,17 +121,26 @@ def validate_png(data):
         chunks += 1
         if chunks > MAX_CHUNKS:
             fail(f"entry.png has more than {MAX_CHUNKS} chunks")
-        pos += 12 + length
         if ctype == b"IEND":
-            if length != 0 or stored_crc != IEND_CRC:
-                fail("entry.png has a malformed IEND chunk")
-            if pos != len(data):
-                fail("entry.png has trailing data after IEND")
+            verify_iend(data, pos, length, stored_crc)
             seen_iend = True
             break
+        pos += 12 + length
     if not seen_iend:
         fail("entry.png does not end with a proper IEND chunk")
     return width, height
+
+
+def print_summary(dst, data, width, height):
+    """Print a short verification summary for the written entry."""
+    digest = hashlib.sha256(data).hexdigest()
+    print("verification summary:")
+    print(f"  file:       {dst}")
+    print(f"  dimensions: {width}x{height}")
+    print(f"  size:       {len(data)} bytes")
+    print(f"  sha256:     {digest}")
+    print("  signature:  OK (PNG)")
+    print("  IEND:       OK (clean trailer, no trailing data)")
 
 
 def main():
@@ -108,8 +158,7 @@ def main():
         back = f.read()
     if back != data:
         fail("read-back mismatch: output differs from entry.png")
-    digest = hashlib.sha256(data).hexdigest()
-    print(f"wrote {dst} ({len(data)} bytes, {width}x{height}, sha256 {digest})")
+    print_summary(dst, data, width, height)
 
 
 if __name__ == "__main__":
