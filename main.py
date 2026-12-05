@@ -7,7 +7,8 @@ back and verifies the copy.
 
 The entry must be exactly 1024x1024 and at most 1 MiB; anything else is
 rejected loudly before a single byte is written. After writing, a short
-verification summary (dimensions, size, sha256) is printed to stdout.
+verification summary (dimensions, size, sha256, and the full PNG chunk
+list with every chunk's CRC checked) is printed to stdout.
 """
 
 import hashlib
@@ -82,6 +83,10 @@ def validate_png(data):
     every chunk's CRC, and that the stream ends with a proper IEND
     chunk. A PNG that fails any of these is rejected before anything
     is written.
+
+    Returns (width, height, chunks) where chunks is the ordered list
+    of (type, length) pairs seen in the file, so the caller can report
+    the full chunk walk in the verification summary.
     """
     if len(data) > MAX_BYTES:
         fail(f"entry.png is {len(data)} bytes, over the 1 MiB limit")
@@ -104,6 +109,7 @@ def validate_png(data):
         )
     pos = 8
     chunks = 0
+    chunk_list = []
     seen_iend = False
     while pos < len(data):
         if len(data) - pos < 12:
@@ -121,6 +127,7 @@ def validate_png(data):
         chunks += 1
         if chunks > MAX_CHUNKS:
             fail(f"entry.png has more than {MAX_CHUNKS} chunks")
+        chunk_list.append((ctype.decode("latin-1"), length))
         if ctype == b"IEND":
             verify_iend(data, pos, length, stored_crc)
             seen_iend = True
@@ -128,11 +135,16 @@ def validate_png(data):
         pos += 12 + length
     if not seen_iend:
         fail("entry.png does not end with a proper IEND chunk")
-    return width, height
+    return width, height, chunk_list
 
 
-def print_summary(dst, data, width, height):
-    """Print a short verification summary for the written entry."""
+def print_summary(dst, data, width, height, chunk_list):
+    """Print a short verification summary for the written entry.
+
+    Besides dimensions, size and sha256, the summary lists every PNG
+    chunk found during the walk (type and data length), each of which
+    already passed its CRC check in validate_png.
+    """
     digest = hashlib.sha256(data).hexdigest()
     print("verification summary:")
     print(f"  file:       {dst}")
@@ -141,12 +153,15 @@ def print_summary(dst, data, width, height):
     print(f"  sha256:     {digest}")
     print("  signature:  OK (PNG)")
     print("  IEND:       OK (clean trailer, no trailing data)")
+    print(f"  chunks:     {len(chunk_list)} chunks, all CRCs OK")
+    for ctype, length in chunk_list:
+        print(f"    {ctype} {length} bytes")
 
 
 def main():
     with open(SRC, "rb") as f:
         data = f.read()
-    width, height = validate_png(data)
+    width, height, chunk_list = validate_png(data)
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.environ.get(
         "OUTPUT_DIR", "/output"
     )
@@ -158,7 +173,7 @@ def main():
         back = f.read()
     if back != data:
         fail("read-back mismatch: output differs from entry.png")
-    print_summary(dst, data, width, height)
+    print_summary(dst, data, width, height, chunk_list)
 
 
 if __name__ == "__main__":
